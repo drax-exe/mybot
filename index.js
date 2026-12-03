@@ -21,9 +21,38 @@ function playNext(id, textChannel) {
   }
   const target = query.startsWith('http') ? query : `ytsearch1:${query}`;
   console.log("Playing:", query);
-  s.proc = spawn('yt-dlp', ['--js-runtimes', 'node', '--no-playlist',
-    '-f', 'bestaudio/best', '-o', '-', '--', target],
-    { stdio: ['ignore', 'pipe', 'inherit'] });
+
+  // === INI YANG DIGANTI ===
+  s.proc = spawn('yt-dlp', [
+    '--js-runtimes', 'node:deno',
+    '--no-playlist',
+    '--no-check-certificates',
+    '--extractor-args', 'youtube:player_client=android,ios,web',
+    '--extractor-args', 'youtube:player_skip=webpage,configs',
+    '--retries', '3',
+    '--fragment-retries', '3',
+    '--no-warnings',
+    '-f', 'bestaudio/best',
+    '-o', '-', '--', target
+  ], { stdio: ['ignore', 'pipe', 'inherit'] });
+
+  let started = false;
+
+  s.proc.stdout.on('data', () => { started = true; });
+
+  // Kalau yt-dlp gagal, langsung skip ke lagu berikutnya
+  s.proc.on('close', (code) => {
+    if (!started && s.nowPlaying === query) {
+      console.log(`Gagal muter: ${query}, skip ke berikutnya...`);
+      setTimeout(() => playNext(id, textChannel), 1000);
+    }
+  });
+
+  s.proc.on('error', (e) => {
+    console.log("yt-dlp error:", e.message);
+    setTimeout(() => playNext(id, textChannel), 1000);
+  });
+
   const resource = createAudioResource(s.proc.stdout);
   s.player.play(resource);
   s.nowPlaying = query;
@@ -43,7 +72,10 @@ async function joinStayVC() {
       s = { connection, player, queue: [], nowPlaying: null };
       servers.set(guild.id, s);
       player.on(AudioPlayerStatus.Idle, () => playNext(guild.id));
-      player.on('error', (e) => console.error("Player error:", e.message));
+      player.on('error', (e) => {
+        console.error("Player error:", e.message);
+        playNext(guild.id);
+      });
       connection.on(VoiceConnectionStatus.Disconnected, async () => {
         console.log("Bot ke-disconnect! Join lagi 3 detik...");
         await new Promise(r => setTimeout(r, 3000));
@@ -104,7 +136,10 @@ client.on('messageCreate', (m) => {
       s = { connection, player, queue: [], nowPlaying: null };
       servers.set(m.guild.id, s);
       player.on(AudioPlayerStatus.Idle, () => playNext(m.guild.id, m.channel));
-      player.on('error', (e) => console.error(e.message));
+      player.on('error', (e) => {
+        console.error(e.message);
+        playNext(m.guild.id, m.channel);
+      });
     }
     const query = args.join(' ');
     s.queue.push(query);
