@@ -1,2 +1,2 @@
-FROM ghcr.io/lavalink-dev/lavalink:4
+FROM ghcr.io/lavalink-devs/lavalink:4.2.2
 COPY application.yml /opt/Lavalink/application.yml
