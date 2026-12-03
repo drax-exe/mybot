@@ -32,8 +32,8 @@ function playNext(id, textChannel) {
 
 async function joinStayVC() {
   try {
-    const guild = await client.guilds.fetch(1455750787534819360);
-    const channel = await guild.channels.fetch(1577900835289956403);
+    const guild = await client.guilds.fetch(STAY_GUILD_ID);
+    const channel = await guild.channels.fetch(STAY_VC_ID);
     let s = servers.get(guild.id);
     if (!s) {
       const connection = joinVoiceChannel({ channelId: channel.id, guildId: guild.id,
