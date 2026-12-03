@@ -1,7 +1,5 @@
 const { Client, GatewayIntentBits: I } = require('discord.js');
-const { joinVoiceChannel, createAudioPlayer, createAudioResource,
-        AudioPlayerStatus, VoiceConnectionStatus } = require('@discordjs/voice');
-const { spawn } = require('child_process');
+const { Shoukaku, Connectors } = require('shoukaku');
 
 const client = new Client({ intents: [I.Guilds, I.GuildMessages, I.MessageContent, I.GuildVoiceStates, I.GuildMembers] });
 const servers = new Map();
@@ -10,87 +8,110 @@ const afkUsers = new Map();
 const STAY_VC_ID = process.env.STAY_VC_ID;
 const STAY_GUILD_ID = process.env.STAY_GUILD_ID;
 
-function playNext(id, textChannel) {
+// ===== LAVALINK =====
+const shoukaku = new Shoukaku(new Connectors.DiscordJS(client), [{
+  name: 'draxx-node',
+  url: `${process.env.LAVALINK_HOST}:${process.env.LAVALINK_PORT || 443}`,
+  auth: process.env.LAVALINK_PASSWORD || 'draxx123',
+  secure: process.env.LAVALINK_SECURE === 'true'
+}]);
+shoukaku.on('ready', (name) => console.log(`Lavalink ${name} connected!`));
+shoukaku.on('error', (_, e) => console.log("Lavalink error:", e.message));
+
+async function playNext(id, textChannel) {
   const s = servers.get(id);
   if (!s) return;
-  s.proc?.kill();
   const query = s.queue.shift();
   if (!query) {
     s.queue.push("lofi hip hop radio chill");
     return playNext(id, textChannel);
   }
-  const target = query.startsWith('http') ? query : `ytsearch1:${query}`;
-  console.log("Playing:", query);
-
-  // === INI YANG DIGANTI ===
-  s.proc = spawn('yt-dlp', [
-    '--js-runtimes', 'node:deno',
-    '--no-playlist',
-    '--no-check-certificates',
-    '--extractor-args', 'youtube:player_client=android,ios,web',
-    '--extractor-args', 'youtube:player_skip=webpage,configs',
-    '--retries', '3',
-    '--fragment-retries', '3',
-    '--no-warnings',
-    '-f', 'bestaudio/best',
-    '-o', '-', '--', target
-  ], { stdio: ['ignore', 'pipe', 'inherit'] });
-
-  let started = false;
-
-  s.proc.stdout.on('data', () => { started = true; });
-
-  // Kalau yt-dlp gagal, langsung skip ke lagu berikutnya
-  s.proc.on('close', (code) => {
-    if (!started && s.nowPlaying === query) {
-      console.log(`Gagal muter: ${query}, skip ke berikutnya...`);
-      setTimeout(() => playNext(id, textChannel), 1000);
+  try {
+    const node = shoukaku.getNode();
+    if (!node) {
+      console.log("Lavalink belum connect, retry 3 detik...");
+      s.queue.unshift(query);
+      setTimeout(() => playNext(id, textChannel), 3000);
+      return;
     }
-  });
+    const isLink = query.startsWith('http');
+    const searchQuery = isLink ? query : `ytsearch:${query}`;
+    console.log("Playing via Lavalink:", query);
 
-  s.proc.on('error', (e) => {
-    console.log("yt-dlp error:", e.message);
+    const result = await node.rest.resolve(searchQuery);
+    if (!result || !result.data?.length) {
+      console.log(`Gak ketemu: ${query}, skip...`);
+      return playNext(id, textChannel);
+    }
+
+    // Kalau playlist 【entity-Spotify¦canonical_name=Spotify】 / YouTube, masukin semua ke queue
+    if (result.loadType === 'playlist' && result.data.length > 1) {
+      const first = result.data[0];
+      for (let i = 1; i < result.data.length; i++) {
+        s.queue.push(result.data[i].info.title + " - " + result.data[i].info.author);
+      }
+      if (textChannel) textChannel.send(`📃 Playlist ke-load: **${result.playlistInfo?.name || 'Playlist'}** (${result.data.length} lagu)`).catch(()=>{});
+      await s.player.playTrack({ track: first.encoded });
+      s.nowPlaying = first.info.title;
+      if (textChannel) textChannel.send(`🎵 Now Playing: **${first.info.title}** - ${first.info.author}`).catch(()=>{});
+      return;
+    }
+
+    const track = result.data[0];
+    await s.player.playTrack({ track: track.encoded });
+    s.nowPlaying = track.info.title;
+    if (textChannel) textChannel.send(`🎵 Now Playing: **${track.info.title}** - ${track.info.author}`).catch(()=>{});
+  } catch (e) {
+    console.log("Play error:", e.message);
     setTimeout(() => playNext(id, textChannel), 1000);
-  });
+  }
+}
 
-  const resource = createAudioResource(s.proc.stdout);
-  s.player.play(resource);
-  s.nowPlaying = query;
-  if (textChannel) textChannel.send(`🎵 Now Playing: **${query}**`).catch(()=>{});
+async function getOrCreateServer(guildId, channelId, textChannel) {
+  let s = servers.get(guildId);
+  if (s) return s;
+  const player = await shoukaku.joinVoiceChannel({
+    guildId: guildId,
+    channelId: channelId,
+    shardId: 0,
+    deaf: false,
+    mute: false
+  });
+  s = { player, queue: [], nowPlaying: null, textChannel: textChannel || null };
+  servers.set(guildId, s);
+
+  player.on('end', () => playNext(guildId, s.textChannel || textChannel));
+  player.on('exception', (e) => {
+    console.log("Player exception:", e);
+    playNext(guildId, s.textChannel || textChannel);
+  });
+  player.on('closed', async () => {
+    console.log("Bot ke-disconnect! Join lagi 3 detik...");
+    await new Promise(r => setTimeout(r, 3000));
+    // Coba join lagi ke VC yang sama
+    try {
+      const guild = await client.guilds.fetch(guildId);
+      const ch = await guild.channels.fetch(channelId);
+      if (ch) joinStayVC();
+    } catch {}
+  });
+  return s;
 }
 
 async function joinStayVC() {
   try {
     const guild = await client.guilds.fetch(STAY_GUILD_ID);
     const channel = await guild.channels.fetch(STAY_VC_ID);
-    let s = servers.get(guild.id);
-    if (!s) {
-      const connection = joinVoiceChannel({ channelId: channel.id, guildId: guild.id,
-        adapterCreator: guild.voiceAdapterCreator, selfDeaf: false, selfMute: false });
-      const player = createAudioPlayer();
-      connection.subscribe(player);
-      s = { connection, player, queue: [], nowPlaying: null };
-      servers.set(guild.id, s);
-      player.on(AudioPlayerStatus.Idle, () => playNext(guild.id));
-      player.on('error', (e) => {
-        console.error("Player error:", e.message);
-        playNext(guild.id);
-      });
-      connection.on(VoiceConnectionStatus.Disconnected, async () => {
-        console.log("Bot ke-disconnect! Join lagi 3 detik...");
-        await new Promise(r => setTimeout(r, 3000));
-        try { connection.rejoin(); } catch { joinStayVC(); }
-      });
-    }
+    const s = await getOrCreateServer(guild.id, channel.id);
     console.log(`Stay di VC: ${channel.name}`);
-    if (s.player.state.status === AudioPlayerStatus.Idle) {
+    if (!s.nowPlaying && s.queue.length === 0) {
       s.queue.push("lofi hip hop radio chill");
       playNext(guild.id);
     }
   } catch(e) { console.log("Join error:", e.message); }
 }
 
-client.on('messageCreate', (m) => {
+client.on('messageCreate', async (m) => {
   if (m.author.bot || !m.guild) return;
 
   // --- AFK: kalo yang AFK chat lagi, AFK hilang ---
@@ -130,30 +151,26 @@ client.on('messageCreate', (m) => {
     if (!vc) return m.reply('Masuk voice channel dulu.');
     if (!args.length) return m.reply('Contoh: d!play judul lagu');
     if (!s) {
-      const connection = joinVoiceChannel({ channelId: vc.id, guildId: m.guild.id, adapterCreator: m.guild.voiceAdapterCreator });
-      const player = createAudioPlayer();
-      connection.subscribe(player);
-      s = { connection, player, queue: [], nowPlaying: null };
-      servers.set(m.guild.id, s);
-      player.on(AudioPlayerStatus.Idle, () => playNext(m.guild.id, m.channel));
-      player.on('error', (e) => {
-        console.error(e.message);
-        playNext(m.guild.id, m.channel);
-      });
+      s = await getOrCreateServer(m.guild.id, vc.id, m.channel);
+      s.textChannel = m.channel;
+    } else {
+      s.textChannel = m.channel;
+      // Kalau bot belum di VC yang sama, pindah
+      try { await s.player.moveVoiceChannel(vc.id); } catch {}
     }
     const query = args.join(' ');
     s.queue.push(query);
-    if (s.player.state.status === AudioPlayerStatus.Idle) playNext(m.guild.id, m.channel);
+    if (!s.nowPlaying) playNext(m.guild.id, m.channel);
     else m.reply(`➕ Masuk antrean: **${query}**`);
   }
 
   if (cmd === 'd!skip' && s) {
-    s.player.stop();
+    s.player.stopTrack();
     m.reply('⏭️ Di-skip!');
   }
 
-  if (cmd === 'd!pause' && s) { s.player.pause(); m.reply('⏸️ Di-pause!'); }
-  if (cmd === 'd!resume' && s) { s.player.unpause(); m.reply('▶️ Lanjut lagi!'); }
+  if (cmd === 'd!pause' && s) { s.player.setPaused(true); m.reply('⏸️ Di-pause!'); }
+  if (cmd === 'd!resume' && s) { s.player.setPaused(false); m.reply('▶️ Lanjut lagi!'); }
 
   if (cmd === 'd!queue') {
     if (!s || s.queue.length === 0) return m.reply('Antrean kosong, lagi muter lofi biar stay.');
@@ -169,8 +186,8 @@ client.on('messageCreate', (m) => {
 
   if (cmd === 'd!stop' && s) {
     s.queue.length = 0;
-    s.proc?.kill();
-    s.player.stop();
+    s.player.stopTrack();
+    s.nowPlaying = null;
     setTimeout(() => {
       if (servers.has(m.guild.id)) {
         s.queue.push("lofi hip hop radio chill");
@@ -182,9 +199,8 @@ client.on('messageCreate', (m) => {
 
   if (cmd === 'd!leave' && s) {
     servers.delete(m.guild.id);
-    s.proc?.kill();
-    s.player.stop();
-    s.connection.destroy();
+    s.player.stopTrack();
+    try { await shoukaku.leaveVoiceChannel(m.guild.id); } catch {}
     m.reply('👋 Oke gue cabut dari VC!');
   }
 
